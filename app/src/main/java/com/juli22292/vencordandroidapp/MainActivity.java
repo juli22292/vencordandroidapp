@@ -138,6 +138,29 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void retryPendingInstall(String targetPackage) {
+            if (!getPackageManager().canRequestPackageInstalls()) {
+                notifyPatchFinished(false);
+                requestInstallPermission();
+                return;
+            }
+            patchManager.retryPendingPatchedInstall(targetPackage, patchCallback);
+        }
+
+        @JavascriptInterface
+        public void openPendingConfirmation() {
+            runOnUiThread(() -> {
+                Intent confirmation = InstallService.getPendingConfirmation();
+                if (confirmation == null) return;
+                try {
+                    startActivity(confirmation);
+                } catch (RuntimeException e) {
+                    sendLogToUi("Android-Bestätigung konnte nicht geöffnet werden: " + e.getMessage(), "err");
+                }
+            });
+        }
+
+        @JavascriptInterface
         public void uninstallVencord(String targetPackage) {
             sendLogToUi("Starte Deinstallation von gepatchtem " + targetPackage + " & VencordForAndroid...", "warn");
             patchManager.uninstallPatchedDiscord(targetPackage, patchCallback);

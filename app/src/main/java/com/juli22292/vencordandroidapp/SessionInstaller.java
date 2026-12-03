@@ -10,6 +10,7 @@ import android.os.Build;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.util.List;
 
@@ -31,8 +32,16 @@ public class SessionInstaller {
                 PackageInstaller.SessionParams.MODE_FULL_INSTALL
         );
         params.setAppPackageName(targetPackage);
+        long sessionSize = 0;
+        for (File apk : apks) {
+            long apkSize = apk.length();
+            if (!apk.isFile() || apkSize == 0) throw new IOException("Eine vorbereitete APK fehlt: " + apk.getName());
+            sessionSize += apkSize;
+        }
+        params.setSize(sessionSize);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             params.setInstallScenario(PackageManager.INSTALL_SCENARIO_FAST);
+            params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED);
         }
 
         int sessionId = packageInstaller.createSession(params);
@@ -63,7 +72,13 @@ public class SessionInstaller {
             session.commit(pendingIntent.getIntentSender());
             committed = true;
         } finally {
-            if (!committed) packageInstaller.abandonSession(sessionId);
+            if (!committed) {
+                try {
+                    packageInstaller.abandonSession(sessionId);
+                } catch (IllegalStateException | SecurityException ignored) {
+                    // The system can close a failed session before the owner can abandon it.
+                }
+            }
         }
     }
 

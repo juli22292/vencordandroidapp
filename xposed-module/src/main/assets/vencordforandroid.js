@@ -5,17 +5,17 @@ function _createClass(e, r, t) { return r && _defineProperties(e.prototype, r), 
 function _toPropertyKey(t) { var i = _toPrimitive(t, "string"); return "symbol" == typeof i ? i : i + ""; }
 function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; if ("undefined" != typeof Symbol && void 0 !== (r = t[Symbol.toPrimitive])) { var i = r.call(t, e || "default"); if ("object" != typeof i) return i; throw new TypeError("@@toPrimitive must return a primitive value."); } return ("string" === e ? String : Number)(t); }
 /**
- * VencordForAndroid v0.1.3 (React Native / Hermes Bundle for com.discord)
+ * VencordForAndroid v0.1.4 (React Native / Hermes Bundle for com.discord)
  * Repository: https://github.com/juli22292/vencordforandroid
- * Includes 170 plugin definitions
- * Built: 2026-11-27T15:57:07.893Z
+ * Includes 5 Android plugins
+ * Built: 2026-12-03T16:11:25.879Z
  */
 (function (global) {
   "use strict";
 
   try {
     // --- Module: src/core/Version.js ---
-    const CORE_VERSION = "0.1.3";
+    const CORE_VERSION = "0.1.4";
 
     // --- Module: src/core/Settings.js ---
     /**
@@ -163,7 +163,8 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
         }
       }, {
         key: "save",
-        value: function save(changedPath = "") {
+        value: function save(changedPath = "", replay = null) {
+          this.nativeConnectionEdits?.push(replay);
           try {
             const storage = this.nativeCache ?? this._getNativeStorage();
             const write = storage.setItem(STORAGE_KEY, JSON.stringify(this.plain));
@@ -175,17 +176,35 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
         }
       }, {
         key: "connectNativeCache",
-        value: async function connectNativeCache(cache) {
-          if (typeof cache?.getItem !== "function" || typeof cache.setItem !== "function") return;
+        value: async function connectNativeCache(cache, timeoutMs = 1500) {
+          if (typeof cache?.getItem !== "function" || typeof cache.setItem !== "function") return false;
+          const edits = [];
+          this.nativeConnectionEdits = edits;
+          let timer;
           try {
-            const saved = await cache.getItem(STORAGE_KEY);
+            const read = Promise.resolve(cache.getItem(STORAGE_KEY));
+            const saved = typeof setTimeout === "function" ? await Promise.race([read, new Promise((_resolve, reject) => {
+              timer = setTimeout(() => reject(new Error("Native settings read timed out")), timeoutMs);
+            })]) : await read;
             this.nativeCache = cache;
-            if (saved) {
-              this._replaceSettings(this._normalize(JSON.parse(saved)));
-              this._notify("*");
+            if (saved && !edits.includes(null)) {
+              try {
+                const restored = this._normalize(JSON.parse(saved));
+                for (const apply of edits) apply(restored);
+                this._replaceSettings(restored);
+              } catch (error) {
+                console.error("[VencordForAndroid:SettingsStore] Invalid saved settings:", error);
+              }
             }
+            this.nativeConnectionEdits = null;
+            if (edits.length) this.save("*");else this._notify("*");
+            return true;
           } catch (err) {
             console.error("[VencordForAndroid:SettingsStore] Read failed:", err);
+            return false;
+          } finally {
+            if (timer !== undefined) clearTimeout(timer);
+            this.nativeConnectionEdits = null;
           }
         }
       }, {
@@ -197,7 +216,9 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
         key: "set",
         value: function set(key, value) {
           this.plain[key] = value;
-          this.save(key);
+          this.save(key, settings => {
+            settings[key] = value;
+          });
         }
       }, {
         key: "getPluginConfig",
@@ -252,21 +273,36 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
         key: "setPluginEnabled",
         value: function setPluginEnabled(pluginName, enabled) {
           const cfg = this.getPluginConfig(pluginName);
-          cfg.enabled = Boolean(enabled);
-          this.save(`plugins.${pluginName}.enabled`);
+          const nextEnabled = Boolean(enabled);
+          if (cfg.enabled === nextEnabled && !this.nativeConnectionEdits) return;
+          cfg.enabled = nextEnabled;
+          this.save(`plugins.${pluginName}.enabled`, settings => {
+            const plugin = settings.plugins[pluginName] ??= {
+              enabled: false,
+              options: {}
+            };
+            plugin.enabled = nextEnabled;
+          });
         }
       }, {
         key: "setPluginOption",
         value: function setPluginOption(pluginName, optionKey, value) {
           const cfg = this.getPluginConfig(pluginName);
-          if (!cfg.options) cfg.options = {};
-          Object.defineProperty(cfg.options, optionKey, {
+          const setOption = options => Object.defineProperty(options, optionKey, {
             value,
             enumerable: true,
             configurable: true,
             writable: true
           });
-          this.save(`plugins.${pluginName}.${String(optionKey)}`);
+          setOption(cfg.options);
+          const enabled = cfg.enabled;
+          this.save(`plugins.${pluginName}.${String(optionKey)}`, settings => {
+            const plugin = settings.plugins[pluginName] ??= {
+              enabled,
+              options: {}
+            };
+            setOption(plugin.options);
+          });
         }
       }, {
         key: "addGlobalChangeListener",
@@ -363,20 +399,35 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
           const wrapped = function (...args) {
             if (!entry.active) return original.apply(this, args);
             if (type === "before") {
+              const draftArgs = args.slice();
               try {
-                const newArgs = callback(args, this);
-                if (Array.isArray(newArgs)) args = newArgs;
+                const newArgs = callback(draftArgs, this);
+                args = Array.isArray(newArgs) ? newArgs : draftArgs;
               } catch (err) {
                 console.error(`[VencordForAndroid:Patcher] Error in before patch (${callerId}.${method}):`, err);
               }
               return original.apply(this, args);
             }
             if (type === "instead") {
+              let calledOriginal = false;
+              let originalThrew = false;
+              let originalResult;
+              const callOriginal = (...originalArgs) => {
+                calledOriginal = true;
+                try {
+                  originalResult = original.apply(this, originalArgs);
+                  return originalResult;
+                } catch (error) {
+                  originalThrew = true;
+                  throw error;
+                }
+              };
               try {
-                return callback(args, original.bind(this), this);
+                return callback(args.slice(), callOriginal, this);
               } catch (err) {
+                if (originalThrew) throw err;
                 console.error(`[VencordForAndroid:Patcher] Error in instead patch (${callerId}.${method}):`, err);
-                return original.apply(this, args);
+                return calledOriginal ? originalResult : original.apply(this, args);
               }
             }
             const res = original.apply(this, args);
@@ -519,14 +570,17 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
         value: function _notifyWaiters(record) {
           if (this.waitSubscriptions.size === 0) return;
           for (const sub of Array.from(this.waitSubscriptions)) {
-            const exports = record.exports;
+            if (sub.matching || !this.waitSubscriptions.has(sub)) continue;
+            sub.matching = true;
             try {
-              const match = sub.filter(exports) ? exports : exports?.default && sub.filter(exports.default) ? exports.default : null;
-              if (!match) continue;
-              this.waitSubscriptions.delete(sub);
-              sub.callback(match);
+              const exports = record.exports;
+              if (sub.tryMatch(exports) || sub.tryMatch(exports?.default)) {
+                this.waitSubscriptions.delete(sub);
+              }
             } catch (error) {
-              globalThis.console?.error?.("[VencordForAndroid] Module callback:", error);
+              globalThis.console?.error?.("[VencordForAndroid] Module exports:", error);
+            } finally {
+              sub.matching = false;
             }
           }
         }
@@ -681,17 +735,32 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
         key: "waitFor",
         value: function waitFor(filterOrProps, callback) {
           const filter = Array.isArray(filterOrProps) ? m => m && (typeof m === "object" || typeof m === "function") && filterOrProps.every(p => p in m) : typeof filterOrProps === "string" ? m => m && (typeof m === "object" || typeof m === "function") && (filterOrProps in m || m.displayName === filterOrProps || m.name === filterOrProps) : filterOrProps;
-          const existing = this.find(filter);
-          if (existing) {
-            callback(existing);
-            return () => {};
-          }
+          const tryMatch = module => {
+            if (!module) return false;
+            try {
+              return filter(module) && callback(module) !== false;
+            } catch (error) {
+              globalThis.console?.error?.("[VencordForAndroid] Module callback:", error);
+              return false;
+            }
+          };
+          if (this.find(tryMatch)) return () => {};
           const sub = {
-            filter,
-            callback
+            tryMatch,
+            matching: false
           };
           this.waitSubscriptions.add(sub);
           return () => this.waitSubscriptions.delete(sub);
+        }
+      }, {
+        key: "waitForPatchable",
+        value: function waitForPatchable(method, relatedMethods, callback) {
+          return this.waitFor(module => typeof module?.[method] === "function" && relatedMethods.every(related => typeof module[related] === "function"), module => {
+            const target = this.patchableMetroExport(module, method);
+            const descriptor = Object.getOwnPropertyDescriptor(target, method);
+            if (!descriptor?.writable && !descriptor?.configurable) return false;
+            return callback(target);
+          });
         }
       }, {
         key: "Common",
@@ -782,6 +851,7 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
           if (plugin.settings) {
             plugin.settings.pluginName = plugin.name;
           }
+          if (!this._isAvailable(plugin)) return;
           const defaultOptions = {};
           if (plugin.options) {
             for (const [key, opt] of Object.entries(plugin.options)) {
@@ -805,17 +875,17 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
         key: "getAllPlugins",
         value: function getAllPlugins() {
           return Array.from(this.registry.values()).map(plugin => {
-            const cfg = Settings.getPluginConfig(plugin.name, {
-              enabledByDefault: plugin.enabledByDefault
-            });
             const available = this._isAvailable(plugin);
+            const cfg = available ? Settings.getPluginConfig(plugin.name, {
+              enabledByDefault: plugin.enabledByDefault
+            }) : null;
             return {
               ...plugin,
               available,
-              enabled: available && Boolean(plugin.required || cfg.enabled),
+              enabled: available && Boolean(plugin.required || cfg?.enabled),
               running: this.running.has(plugin.name),
               optionValues: {
-                ...(cfg.options || {})
+                ...cfg?.options
               }
             };
           });
@@ -850,24 +920,36 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
         value: function _ensureMessageEventHooked(method, marker, listeners, messageIndex) {
           if (this.messageEventWaiters.has(method)) return;
           const id = `VencordMessageEventsAPI.${method}`;
-          const cancelWait = Patcher.waitFor([method, marker], actions => {
+          const cancelWait = Patcher.waitForPatchable(method, [marker], actions => {
             Patcher.before(id, actions, method, args => {
-              if (!listeners.size || typeof args[messageIndex]?.content !== "string") return;
+              const original = args[messageIndex];
+              const originalContent = original?.content;
+              if (!listeners.size || typeof originalContent !== "string") return;
               const message = {
-                ...args[messageIndex]
+                ...original,
+                content: originalContent
               };
               const context = args.slice(0, messageIndex);
               for (const listener of listeners.values()) {
+                const previousContent = message.content;
                 try {
                   listener(...context, message);
                 } catch (error) {
+                  message.content = previousContent;
                   console.error(`[VencordForAndroid:MessageEventsAPI] ${method} listener:`, error);
                 }
               }
-              if (message.content !== args[messageIndex].content) {
-                args[messageIndex] = message;
-                return args;
-              }
+              if (typeof message.content !== "string" || message.content === originalContent) return;
+              if (!message.content.trim() && originalContent.trim()) return;
+              const descriptors = Object.getOwnPropertyDescriptors(original);
+              descriptors.content = {
+                value: message.content,
+                configurable: descriptors.content?.configurable ?? true,
+                enumerable: descriptors.content?.enumerable ?? true,
+                writable: descriptors.content?.writable ?? true
+              };
+              args[messageIndex] = Object.create(Object.getPrototypeOf(original), descriptors);
+              return args;
             });
           });
           this.messageEventWaiters.set(method, () => {
@@ -1253,7 +1335,13 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
     let clearUrlsRules = clearUrlsFallback;
     let clearUrlsRequest;
     function compileClearUrlsRules(providers) {
-      const compile = patterns => patterns?.map(pattern => new RegExp(pattern, "i"));
+      const compile = patterns => patterns?.flatMap(pattern => {
+        try {
+          return [new RegExp(pattern, "i")];
+        } catch {
+          return [];
+        }
+      });
       return Object.values(providers).flatMap(provider => {
         try {
           return [{
@@ -1314,7 +1402,7 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
       enabledByDefault: true,
       start() {
         if (clearUrlsRequest || typeof fetch !== "function") return;
-        clearUrlsRequest = fetch(clearUrlsRulesUrl).then(response => {
+        clearUrlsRequest = Promise.resolve().then(() => fetch(clearUrlsRulesUrl)).then(response => {
           if (!response.ok) throw new Error("ClearURLs rule download failed");
           return response.json();
         }).then(({
@@ -1451,7 +1539,7 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
       start({
         patcher
       }) {
-        return patcher.waitFor(["startTyping", "stopTyping"], actions => {
+        return patcher.waitForPatchable("startTyping", ["stopTyping"], actions => {
           patcher.instead("SilentTyping", actions, "startTyping", (args, startTyping) => {
             const {
               isEnabled,
@@ -1500,7 +1588,7 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
       start({
         patcher
       }) {
-        return patcher.waitFor(["createPendingReply", "deletePendingReply", "setPendingReplyShouldMention"], actions => {
+        return patcher.waitForPatchable("createPendingReply", ["deletePendingReply", "setPendingReplyShouldMention"], actions => {
           patcher.before("NoReplyMention", actions, "createPendingReply", args => {
             const reply = args[0];
             if (!reply?.shouldMention) return;
@@ -1511,12 +1599,14 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
             } = noReplyMentionSettings.store;
             const userId = reply.message?.author?.id;
             const guildId = reply.channel?.guild_id;
-            const roles = guildId && userId && roleList ? patcher.findByStoreName("GuildMemberStore")?.getMember(guildId, userId)?.roles : null;
-            const isListed = listIncludesId(userList, userId) || Boolean(roles?.some(roleId => listIncludesId(roleList, roleId)));
-            return [{
-              ...reply,
-              shouldMention: Boolean(shouldPingListed) === isListed
-            }, ...args.slice(1)];
+            const roles = guildId && userId && roleList ? patcher.findByStoreName("GuildMemberStore")?.getMember?.(guildId, userId)?.roles : null;
+            const isListed = listIncludesId(userList, userId) || Boolean(Array.isArray(roles) && roles.some(roleId => listIncludesId(roleList, roleId)));
+            if (Boolean(shouldPingListed) !== isListed) {
+              return [{
+                ...reply,
+                shouldMention: false
+              }, ...args.slice(1)];
+            }
           });
         });
       }
@@ -1566,31 +1656,7 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
         name: "juli22292"
       }],
       tags: ["Appearance", "Media"],
-      enabledByDefault: true,
-      start({
-        patcher
-      }) {
-        const ImageResolver = patcher.findByProps("getUserAvatarURL", "getGuildIconURL");
-        if (ImageResolver) {
-          if (typeof ImageResolver.getUserAvatarURL === "function") {
-            patcher.before("AlwaysAnimate", ImageResolver, "getUserAvatarURL", args => {
-              if (args.length >= 2) args[1] = true;
-              return args;
-            });
-          }
-          if (typeof ImageResolver.getGuildIconURL === "function") {
-            patcher.before("AlwaysAnimate", ImageResolver, "getGuildIconURL", args => {
-              if (args[0] && typeof args[0] === "object") {
-                args[0] = {
-                  ...args[0],
-                  canAnimate: true
-                };
-              }
-              return args;
-            });
-          }
-        }
-      }
+      enabledByDefault: true
     });
     const AlwaysExpandRoles = definePlugin({
       name: "AlwaysExpandRoles",
@@ -1628,14 +1694,6 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
           type: "boolean",
           label: "Skip delete server confirmation prompt",
           default: false
-        }
-      },
-      start({
-        patcher
-      }) {
-        const MaskedLinkStore = patcher.findByProps("isTrustedDomain");
-        if (MaskedLinkStore && typeof MaskedLinkStore.isTrustedDomain === "function") {
-          patcher.instead("AlwaysTrust", MaskedLinkStore, "isTrustedDomain", () => true);
         }
       }
     });
@@ -2228,15 +2286,6 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
           label: "Use masked hyperlinks for fake emojis",
           default: true
         }
-      },
-      start({
-        patcher
-      }) {
-        const EmojiPermStore = patcher.findByProps("canUseEmojisEverywhere", "canUseAnimatedEmojis");
-        if (EmojiPermStore) {
-          patcher.instead("FakeNitro", EmojiPermStore, "canUseEmojisEverywhere", () => true);
-          patcher.instead("FakeNitro", EmojiPermStore, "canUseAnimatedEmojis", () => true);
-        }
       }
     });
     const FakeProfileThemes = definePlugin({
@@ -2791,21 +2840,6 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
           type: "boolean",
           label: "Ignore messages sent by yourself",
           default: false
-        }
-      },
-      start({
-        patcher
-      }) {
-        const FluxDispatcher = patcher.findByProps("dispatch", "subscribe");
-        if (FluxDispatcher && typeof FluxDispatcher.dispatch === "function") {
-          patcher.before("MessageLogger", FluxDispatcher, "dispatch", args => {
-            const event = args[0];
-            if (event && event.type === "MESSAGE_DELETE") {
-              event.__vencordLoggedDelete = true;
-              event.type = "MESSAGE_DELETE_LOGGED_BY_VENCORD";
-            }
-            return args;
-          });
         }
       }
     });
@@ -4621,7 +4655,7 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
     function settingsIcon(name, fallback) {
       return function NativeSettingsIcon(props) {
         const React = Patcher.Common.React;
-        const RowIcon = Patcher.findByProps("TableRowIcon", "TableRowGroup")?.TableRowIcon;
+        const RowIcon = Patcher.findByProps("TableRow", "TableRowGroup")?.TableRow?.Icon ?? Patcher.findByProps("TableRowIcon")?.TableRowIcon;
         if (!React || !RowIcon) return null;
         const source = Patcher.findAssetId(name);
         if (source != null) return React.createElement(RowIcon, {
@@ -4729,7 +4763,7 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
     }) {
       const React = Patcher.Common.React;
       const View = Patcher.Common.ReactNative?.View;
-      const design = Patcher.findByProps("TableRowIcon", "TextInput", "Button");
+      const design = Patcher.findByProps("TableRow", "TextInput", "Button");
       const fields = useSettingsValue(() => textOptions.map(({
         pluginName,
         name,
@@ -4740,7 +4774,9 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
         option,
         value: Settings.getPluginConfig(pluginName).options[name] ?? option.default
       })));
-      if (!View || !design) return null;
+      if (!View || !design) {
+        return unavailableSettings(React, "Die Eingabefelder für dieses Plugin sind in dieser Discord-Version nicht verfügbar.");
+      }
       return React.createElement(View, {
         style: {
           padding: 16,
@@ -4761,10 +4797,20 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
         autoCorrect: false
       })), ...(ruleEditor ? renderTextReplaceEditor(React, design, View) : []));
     }
-    function injectVencordSection(sections) {
+    function unavailableSettings(React, message) {
+      const native = Patcher.Common.ReactNative;
+      const Text = Patcher.findByProps("TableRow", "Text")?.Text ?? native?.Text;
+      return React && Text ? React.createElement(Text, {
+        style: {
+          padding: 16
+        }
+      }, message) : null;
+    }
+    function injectVencordSection(sections, isOverview) {
       if (!Array.isArray(sections)) return sections;
-      const accountIndex = sections.findIndex(section => section?.settings?.includes?.("ACCOUNT"));
-      if (accountIndex < 0 || sections.some(section => section?.settings?.includes?.(VENCORD_SETTINGS))) {
+      const contains = (section, id) => Array.isArray(section?.settings) && section.settings.includes(id);
+      const accountIndex = sections.findIndex(section => contains(section, "ACCOUNT"));
+      if (!isOverview && accountIndex < 0 || sections.some(section => contains(section, VENCORD_SETTINGS))) {
         return sections;
       }
       return [...sections.slice(0, accountIndex + 1), {
@@ -4773,10 +4819,10 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
         settings: VENCORD_MAIN_ROWS
       }, ...sections.slice(accountIndex + 1)];
     }
-    function withVencordSections(props) {
+    function withVencordSections(props, isOverview) {
       if (!props || typeof props !== "object") return props;
       if (Array.isArray(props.node?.sections)) {
-        const sections = injectVencordSection(props.node.sections);
+        const sections = injectVencordSection(props.node.sections, isOverview);
         return sections === props.node.sections ? props : {
           ...props,
           node: {
@@ -4785,7 +4831,7 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
           }
         };
       }
-      const sections = injectVencordSection(props.sections);
+      const sections = injectVencordSection(props.sections, isOverview);
       return sections === props.sections ? props : {
         ...props,
         sections
@@ -4793,6 +4839,9 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
     }
     function isMemoizedRenderer(renderer) {
       return renderer?.$$typeof === Symbol.for("react.memo") && typeof renderer.type === "function";
+    }
+    function isSettingsRenderer(renderer) {
+      return typeof renderer === "function" || isMemoizedRenderer(renderer);
     }
     let DiscordSettingsInjector = /*#__PURE__*/function () {
       function DiscordSettingsInjector() {
@@ -4802,6 +4851,7 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
         this.configRegistered = false;
         this.sectionRendered = false;
         this.checkedUpdate = null;
+        this.settingsList = null;
       }
       return _createClass(DiscordSettingsInjector, [{
         key: "init",
@@ -4809,9 +4859,16 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
           if (this.active) return;
           this.active = true;
           this.unpatches.push(Patcher.waitFor(module => module?.SETTING_RENDERER_CONFIG && typeof module.SETTING_RENDERER_CONFIG === "object", module => this.registerConfig(module)));
-          this.unpatches.push(Patcher.waitFor(module => isMemoizedRenderer(module?.SearchableSettingsList) && isMemoizedRenderer(module?.SettingsList), module => this.patchSections(module, "SearchableSettingsList")));
-          this.unpatches.push(Patcher.waitFor(module => typeof module?.SettingsList === "function", module => this.patchSections(module, "SettingsList")));
-          this.unpatches.push(Patcher.waitFor(module => typeof module?.createList === "function", module => this.patchSections(module, "createList")));
+          this.unpatches.push(Patcher.waitFor(module => isSettingsRenderer(module?.SearchableSettingsList) && isSettingsRenderer(module?.SettingsList), module => {
+            if (!this.patchSections(module, "SearchableSettingsList")) return false;
+            this.settingsList = module.SettingsList;
+            return true;
+          }));
+          this.unpatches.push(Patcher.waitFor(module => !module?.SearchableSettingsList && typeof module?.SettingsList === "function", module => {
+            if (!this.patchSections(module, "SettingsList")) return false;
+            this.settingsList ??= module.SettingsList;
+            return true;
+          }));
         }
       }, {
         key: "patchSections",
@@ -4821,7 +4878,7 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
           const target = memoized ? renderer : Patcher.patchableMetroExport(module, key);
           const property = memoized ? "type" : key;
           const descriptor = Object.getOwnPropertyDescriptor(target, property);
-          if (!descriptor?.configurable && !descriptor?.writable) return;
+          if (!descriptor?.configurable && !descriptor?.writable) return false;
           const original = target[property];
           const injector = this;
           Object.defineProperty(target, property, {
@@ -4829,7 +4886,14 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
             enumerable: descriptor.enumerable,
             writable: true,
             value: function (props, ...rest) {
-              const nextProps = injector.configRegistered ? withVencordSections(props) : props;
+              let nextProps = props;
+              if (injector.active && injector.configRegistered) {
+                try {
+                  nextProps = withVencordSections(props, key === "SearchableSettingsList");
+                } catch (error) {
+                  globalThis.console?.warn?.("[VencordForAndroid] Could not extend Discord settings.", error);
+                }
+              }
               if (nextProps !== props && !injector.sectionRendered) {
                 injector.sectionRendered = true;
                 globalThis.console?.log?.("[VencordForAndroid] Vencord section added to Discord settings.");
@@ -4837,7 +4901,11 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
               return original.call(this, nextProps, ...rest);
             }
           });
-          this.unpatches.push(() => Object.defineProperty(target, property, descriptor));
+          const patched = target[property];
+          this.unpatches.push(() => {
+            if (target[property] === patched) Object.defineProperty(target, property, descriptor);
+          });
+          return true;
         }
       }, {
         key: "registerConfig",
@@ -4854,20 +4922,24 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
           } else {
             const target = Patcher.patchableMetroExport(module, key);
             const original = Object.getOwnPropertyDescriptor(target, key);
-            if (!original?.configurable && !original?.writable) return;
+            if (!original?.configurable && !original?.writable) return false;
+            const augmentedConfig = {
+              ...items,
+              ...config
+            };
             Object.defineProperty(target, key, {
               configurable: original.configurable,
               enumerable: original.enumerable,
               writable: true,
-              value: {
-                ...config,
-                ...items
-              }
+              value: augmentedConfig
             });
-            this.unpatches.push(() => Object.defineProperty(target, key, original));
+            this.unpatches.push(() => {
+              if (target[key] === augmentedConfig) Object.defineProperty(target, key, original);
+            });
           }
           this.configRegistered = true;
           globalThis.console?.log?.("[VencordForAndroid] Native Vencord settings registered.");
+          return true;
         }
       }, {
         key: "createItems",
@@ -4898,35 +4970,35 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
           } = {}) => {
             const NativeSettingsPage = () => {
               const React = Patcher.Common.React;
-              const {
-                ScrollView,
-                View
-              } = Patcher.Common.ReactNative ?? {};
-              const renderer = Patcher.findByProps("SettingsList", "SearchableSettingsList") ?? Patcher.findByProps("SettingsList");
-              const list = renderer?.SettingsList;
-              if (!React || !ScrollView || !View || !list) return null;
-              const sections = [{
-                settings: rows
-              }];
-              let fields = null;
-              if (textOptions?.length || ruleEditor) {
-                fields = React.createElement(NativePluginFields, {
-                  textOptions,
-                  ruleEditor
-                });
+              const ScrollView = Patcher.Common.ReactNative?.ScrollView;
+              if (!React || !ScrollView) return null;
+              const list = this.settingsList ?? Patcher.findByProps("SettingsList", "SearchableSettingsList")?.SettingsList;
+              const fields = textOptions?.length || ruleEditor ? React.createElement(NativePluginFields, {
+                textOptions,
+                ruleEditor
+              }) : null;
+              if (!rows.length) {
+                return React.createElement(ScrollView, {
+                  style: {
+                    flex: 1
+                  },
+                  keyboardShouldPersistTaps: "handled"
+                }, fields);
               }
+              if (!list) return unavailableSettings(React, "Die Einstellungen konnten nicht geladen werden.");
               return React.createElement(ScrollView, {
                 style: {
                   flex: 1
                 },
                 keyboardShouldPersistTaps: "handled"
-              }, rows.length ? React.createElement(list, {
+              }, React.createElement(list, {
                 node: {
                   type: "list",
-                  sections
-                },
-                sections
-              }) : null, fields);
+                  sections: [{
+                    settings: rows
+                  }]
+                }
+              }), fields);
             };
             add(id, title, {
               parent,
@@ -4938,13 +5010,22 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
               }
             });
           };
-          screen(VENCORD_SETTINGS, "Vencord", ["VENCORD_ANDROID_VERSION", "VENCORD_ANDROID_AUTO_UPDATE", "VENCORD_ANDROID_SAFE_MODE"], {
+          screen(VENCORD_SETTINGS, "Vencord", ["VENCORD_ANDROID_VERSION", "VENCORD_ANDROID_RUNTIME", "VENCORD_ANDROID_AUTO_UPDATE", "VENCORD_ANDROID_SAFE_MODE"], {
             icon: ["SettingsIcon", "ic_settings_white_24px"]
           });
           add("VENCORD_ANDROID_VERSION", "Version", {
             parent: VENCORD_SETTINGS,
             type: "static",
             useTrailing: () => `v${CORE_VERSION}`
+          });
+          add("VENCORD_ANDROID_RUNTIME", "Plugin-Status", {
+            parent: VENCORD_SETTINGS,
+            type: "static",
+            useTrailing: () => useSettingsValue(() => {
+              const status = globalThis.VencordForAndroid?.getRuntimeStatus?.();
+              if (status?.phase === "ready") return `${status.startedPlugins} gestartet`;
+              return status?.phase === "failed" ? "Start fehlgeschlagen" : "Wird geladen";
+            })
           });
           toggle("VENCORD_ANDROID_AUTO_UPDATE", VENCORD_SETTINGS, "Automatisch nach Updates suchen", () => Settings.get("autoUpdate"), value => Settings.set("autoUpdate", value));
           toggle("VENCORD_ANDROID_SAFE_MODE", VENCORD_SETTINGS, "Abgesicherter Modus", () => Settings.get("safeMode"), value => PluginManager.setSafeMode(value), "Hält optionale Plugins vorübergehend an.");
@@ -5018,9 +5099,16 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
           add("VENCORD_ANDROID_COPY_SETTINGS", "Einstellungen kopieren", {
             parent: VENCORD_BACKUP,
             type: "pressable",
-            onPress: () => {
+            onPress: async () => {
               const clipboard = Patcher.Common.Clipboard;
-              if (typeof clipboard?.setString === "function") clipboard.setString(Settings.exportJSON());else Patcher.Common.ReactNative?.Alert?.alert("Vencord", "Die Zwischenablage ist nicht verfügbar.");
+              const alert = Patcher.Common.ReactNative?.Alert?.alert;
+              try {
+                if (typeof clipboard?.setString !== "function") throw new Error("Missing clipboard");
+                await clipboard.setString(Settings.exportJSON());
+                alert?.("Vencord", "Die Einstellungen wurden in die Zwischenablage kopiert.");
+              } catch {
+                alert?.("Vencord", "Die Einstellungen konnten nicht kopiert werden.");
+              }
             }
           });
           add("VENCORD_ANDROID_RESTORE_SETTINGS", "Einstellungen aus der Zwischenablage wiederherstellen", {
@@ -5029,7 +5117,7 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
             onPress: () => {
               const alert = Patcher.Common.ReactNative?.Alert?.alert;
               const clipboard = Patcher.Common.Clipboard;
-              if (!clipboard?.getString) return alert?.("Vencord", "Die Zwischenablage ist nicht verfügbar.");
+              if (typeof clipboard?.getString !== "function") return alert?.("Vencord", "Die Zwischenablage ist nicht verfügbar.");
               alert?.("Vencord", "Die aktuellen Vencord-Einstellungen durch die Sicherung ersetzen?", [{
                 text: "Abbrechen",
                 style: "cancel"
@@ -5068,17 +5156,40 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
       }, {
         key: "unpatchAll",
         value: function unpatchAll() {
-          for (const unpatch of this.unpatches.reverse()) unpatch();
+          this.active = false;
+          for (const unpatch of this.unpatches.reverse()) {
+            try {
+              unpatch();
+            } catch (error) {
+              globalThis.console?.warn?.("[VencordForAndroid] Could not remove settings hook.", error);
+            }
+          }
           this.unpatches.length = 0;
           this.configRegistered = false;
           this.sectionRendered = false;
-          this.active = false;
+          this.settingsList = null;
         }
       }]);
     }();
     const SettingsInjector = new DiscordSettingsInjector();
 
     // --- Module: src/index.js ---
+    function logRuntime(message, level = 1) {
+      const text = `[VencordForAndroid] ${message}`;
+      try {
+        if (typeof globalThis.nativeLoggingHook === "function") globalThis.nativeLoggingHook(text, level);else globalThis.console?.[level >= 3 ? "error" : "log"]?.(text);
+      } catch {}
+    }
+    function findNativeSettingsCache() {
+      const lookups = [() => globalThis.__turboModuleProxy?.("NativeCacheModule"), () => globalThis.nativeModuleProxy?.NativeCacheModule, () => Patcher.Common.ReactNative?.TurboModuleRegistry?.get?.("NativeCacheModule"), () => Patcher.Common.ReactNative?.NativeModules?.NativeCacheModule, () => Patcher.Common.ReactNative?.NativeModules?.MMKVManager];
+      for (const lookup of lookups) {
+        try {
+          const candidate = lookup();
+          if (typeof candidate?.getItem === "function" && typeof candidate.setItem === "function") return candidate;
+        } catch {}
+      }
+      return null;
+    }
     let VencordForAndroidRuntime = /*#__PURE__*/function () {
       function VencordForAndroidRuntime() {
         _classCallCheck(this, VencordForAndroidRuntime);
@@ -5086,6 +5197,8 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
         this.corruptedVersions = CORRUPTED_VERSIONS;
         this.repository = CORE_REPO;
         this.initialized = false;
+        this.phase = "waiting";
+        this.storage = "pending";
         this.Settings = Settings;
         this.SettingsStore = SettingsStore;
         this.PlainSettings = PlainSettings;
@@ -5104,24 +5217,41 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
         value: function init() {
           if (this.initialized) return;
           PluginManager.registerAll(BUILTIN_PLUGINS);
-          SettingsInjector.init();
           this.initialized = true;
+          try {
+            SettingsInjector.init();
+          } catch (error) {
+            logRuntime(`settings setup failed: ${error}`, 3);
+          }
         }
       }, {
         key: "startPlugins",
         value: async function startPlugins() {
-          if (!this.initialized || this.started) return;
-          this.started = true;
-          const native = Patcher.Common.ReactNative;
-          const nativeModules = native?.NativeModules;
-          const cache = nativeModules?.NativeCacheModule ?? nativeModules?.MMKVManager ?? native?.TurboModuleRegistry?.get?.("NativeCacheModule") ?? native?.TurboModuleRegistry?.get?.("MMKVManager");
-          await Settings.connectNativeCache(cache);
-          if (!this.initialized) return;
-          PluginManager.startAllEnabled();
-          globalThis.console?.log?.(`[VencordForAndroid] v${this.version} started ${PluginManager.running.size} plugins.`);
-          if (Settings.get("autoUpdate") && typeof fetch === "function") {
-            await Updater.checkForUpdates();
+          if (!this.initialized || this.phase !== "waiting") return;
+          this.phase = "starting";
+          try {
+            const hasNativeCache = await Settings.connectNativeCache(findNativeSettingsCache());
+            if (!this.initialized) return;
+            this.storage = hasNativeCache ? "native" : "fallback";
+            PluginManager.startAllEnabled();
+            this.phase = "ready";
+            logRuntime(`runtime ready v${this.version} (storage: ${this.storage}; plugins: ${PluginManager.running.size})`);
+            if (Settings.get("autoUpdate") && typeof fetch === "function") {
+              void Updater.checkForUpdates();
+            }
+          } catch (error) {
+            this.phase = "failed";
+            logRuntime(`runtime startup failed: ${error}`, 3);
           }
+        }
+      }, {
+        key: "getRuntimeStatus",
+        value: function getRuntimeStatus() {
+          return {
+            phase: this.phase,
+            storage: this.storage,
+            startedPlugins: PluginManager.running.size
+          };
         }
       }, {
         key: "uninstall",
@@ -5129,7 +5259,7 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
           SettingsInjector.unpatchAll();
           PluginManager.uninstallAll();
           this.initialized = false;
-          this.started = false;
+          this.phase = "stopped";
         }
       }]);
     }();
@@ -5139,15 +5269,18 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
         globalThis.console?.error?.("[VencordForAndroid] Startup failed:", err);
       });
     };
-    globalThis.VencordForAndroid = VencordForAndroid;
-    globalThis.Vencord = VencordForAndroid;
-    try {
-      VencordForAndroid.init();
-      const metroStarted = typeof globalThis.__r === "function";
-      Patcher.observeMetroDefinitions(startVencordPlugins);
-      if (metroStarted) startVencordPlugins();
-    } catch (err) {
-      globalThis.console?.error?.("[VencordForAndroid] Setup failed:", err);
+    if (!globalThis.VencordForAndroid?.initialized) {
+      const previous = globalThis.VencordForAndroid;
+      globalThis.VencordForAndroid = VencordForAndroid;
+      if (!globalThis.Vencord || globalThis.Vencord === previous) globalThis.Vencord = VencordForAndroid;
+      logRuntime(`bootstrap evaluated v${CORE_VERSION}`);
+      try {
+        VencordForAndroid.init();
+        Patcher.observeMetroDefinitions(startVencordPlugins);
+      } catch (error) {
+        logRuntime(`Metro setup failed: ${error}`, 3);
+      }
+      if (typeof globalThis.__r === "function") startVencordPlugins();
     }
   } catch (error) {
     const message = "[VencordForAndroid] Bundle startup failed: " + (error?.stack || error);

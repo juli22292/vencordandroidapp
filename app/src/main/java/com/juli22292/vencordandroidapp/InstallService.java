@@ -11,6 +11,16 @@ import android.widget.Toast;
  * Handles Android PackageInstaller session callbacks for installing and uninstalling patched Discord APKs.
  */
 public class InstallService extends Service {
+    private static volatile Intent pendingConfirmation;
+
+    static boolean hasPendingConfirmation() {
+        return pendingConfirmation != null;
+    }
+
+    static Intent getPendingConfirmation() {
+        Intent intent = pendingConfirmation;
+        return intent == null ? null : new Intent(intent);
+    }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -36,50 +46,53 @@ public class InstallService extends Service {
             try {
                 if (confirmIntent == null) throw new IllegalStateException("Android-Bestätigung fehlt.");
                 confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                pendingConfirmation = new Intent(confirmIntent);
                 startActivity(confirmIntent);
             } catch (RuntimeException ex) {
-                pm.finishOperation();
-                showResult("Android-Bestätigung konnte nicht geöffnet werden.");
+                if (pendingConfirmation == null) pm.finishOperation();
+                showResult(pm, targetPackage, "Android-Bestätigung konnte nicht geöffnet werden."
+                        + (pendingConfirmation != null ? " Öffne sie im Installer erneut." : ""));
             }
             stopSelf(startId);
             return START_NOT_STICKY;
         }
 
+        pendingConfirmation = null;
         new Thread(() -> {
             boolean waitingForAndroid = false;
             try {
                 if (SessionInstaller.ACTION_INSTALL.equals(action)) {
                     String conflictingPackage = intent.getStringExtra(PackageInstaller.EXTRA_OTHER_PACKAGE_NAME);
                     if (status == PackageInstaller.STATUS_SUCCESS) {
-                        pm.markPatchedSuccess(targetPackage);
-                        showResult("VencordForAndroid wurde installiert.");
+                        pm.clearPreparedInstall(targetPackage);
+                        showResult(pm, targetPackage, "Android hat das Discord-Paket installiert. Öffne Discord und prüfe den Vencord-Abschnitt.");
                     } else if (status == PackageInstaller.STATUS_FAILURE_CONFLICT
                             && intent.getBooleanExtra("allow_replace", false)
                             && (conflictingPackage == null || targetPackage.equals(conflictingPackage))
                             && pm.hasSigningConflict(targetPackage)) {
-                        showResult("Die App-Signatur wechselt. Beim Entfernen können lokale Discord-Daten verloren gehen.");
+                        showResult(pm, targetPackage, "Die App-Signatur wechselt. Beim Entfernen können lokale Discord-Daten verloren gehen.");
                         SessionInstaller.uninstallPackage(this, targetPackage, true);
                         waitingForAndroid = true;
                     } else if (status == PackageInstaller.STATUS_FAILURE_ABORTED) {
-                        showResult("Installation abgebrochen.");
+                        showResult(pm, targetPackage, "Installation abgebrochen.");
                     } else {
-                        showResult("Installation fehlgeschlagen (" + status + "): " + msg);
+                        showResult(pm, targetPackage, "Installation fehlgeschlagen (" + status + "): " + msg);
                     }
                 } else if (SessionInstaller.ACTION_UNINSTALL.equals(action)) {
                     if (status == PackageInstaller.STATUS_SUCCESS && intent.getBooleanExtra("resume_install_after", false)) {
                         pm.resumePendingPatchedInstall(targetPackage);
                         waitingForAndroid = true;
                     } else if (status == PackageInstaller.STATUS_SUCCESS) {
-                        pm.clearPatchedState(targetPackage);
-                        showResult("Gepatchte Discord-App entfernt.");
+                        pm.clearPreparedInstall(targetPackage);
+                        showResult(pm, targetPackage, "Gepatchte Discord-App entfernt.");
                     } else if (status == PackageInstaller.STATUS_FAILURE_ABORTED) {
-                        showResult("Deinstallation abgebrochen.");
+                        showResult(pm, targetPackage, "Deinstallation abgebrochen.");
                     } else {
-                        showResult("Deinstallation fehlgeschlagen (" + status + "): " + msg);
+                        showResult(pm, targetPackage, "Deinstallation fehlgeschlagen (" + status + "): " + msg);
                     }
                 }
             } catch (Exception e) {
-                showResult("Der Vorgang konnte nicht abgeschlossen werden: " + e.getMessage());
+                showResult(pm, targetPackage, "Der Vorgang konnte nicht abgeschlossen werden: " + e.getMessage());
             } finally {
                 if (!waitingForAndroid) pm.finishOperation();
                 stopSelf(startId);
@@ -88,7 +101,8 @@ public class InstallService extends Service {
         return START_NOT_STICKY;
     }
 
-    private void showResult(String message) {
+    private void showResult(VencordPatchManager pm, String targetPackage, String message) {
+        pm.saveInstallResult(targetPackage, message);
         new Handler(getMainLooper()).post(() -> Toast.makeText(this, message, Toast.LENGTH_LONG).show());
     }
 

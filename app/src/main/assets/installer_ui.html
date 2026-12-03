@@ -205,6 +205,7 @@
         }
         .btn:active { transform: scale(0.98); }
         .btn:disabled { opacity: 0.45; pointer-events: none; }
+        .btn[hidden] { display: none; }
         .btn-green { background: var(--discord-green); }
         .btn-blue { background: var(--discord-blue); }
         .btn-red { background: var(--discord-red); }
@@ -308,6 +309,10 @@
             </button>
         </div>
 
+        <button class="btn btn-blue" id="btn-confirm" hidden onclick="window.AndroidInstaller?.openPendingConfirmation()">
+            Android-Bestätigung öffnen
+        </button>
+
         <div>
             <div class="section-label">Patcher-Protokoll</div>
             <div class="console-box" id="console-log"></div>
@@ -322,6 +327,7 @@
         const installerReleasesUrl = `https://github.com/${INSTALLER_REPO}/releases/latest`;
         let systemState = null;
         let busyTimer = null;
+        const shownResults = new Map();
 
         function appendPatchLog(msg, level = "") {
             const box = document.getElementById("console-log");
@@ -335,10 +341,13 @@
 
         function refreshButtons(busy) {
             const selected = systemState?.targets?.find((target) => target.packageName === selectedPackage);
-            document.getElementById("btn-install").disabled = busy || !selected?.detected || selected.actuallyPatched;
+            const installButton = document.getElementById("btn-install");
+            installButton.disabled = busy || (!selected?.detected && !selected?.pendingInstall) || Boolean(selected?.actuallyPatched);
+            installButton.textContent = selected?.pendingInstall ? "Installation fortsetzen" : "Install";
             document.getElementById("btn-repair").disabled = busy || !selected?.actuallyPatched;
             document.getElementById("btn-uninstall").disabled = busy || !selected?.actuallyPatched;
             document.getElementById("btn-open-discord").disabled = busy || !selected?.detected;
+            document.getElementById("btn-confirm").hidden = !systemState?.pendingConfirmation;
         }
 
         function onPatchFinished() {
@@ -358,6 +367,11 @@
 
                 const permBanner = document.getElementById("install-perm-banner");
                 permBanner.classList.toggle("visible", !state.canRequestPackageInstalls);
+                for (const target of state.targets || []) {
+                    if (!target.lastResult || shownResults.get(target.packageName) === target.lastResult) continue;
+                    shownResults.set(target.packageName, target.lastResult);
+                    appendPatchLog(target.lastResult, "info");
+                }
                 renderTargets(state.targets || []);
                 clearTimeout(busyTimer);
                 if (state.operationInProgress) {
@@ -375,7 +389,9 @@
 
             const selected = targets.find((target) => target.packageName === selectedPackage);
             const status = document.getElementById("installed-core-ver");
-            status.textContent = selected?.actuallyPatched ? patchedLabel(selected) : "Nicht installiert";
+            status.textContent = selected?.actuallyPatched ? patchedLabel(selected)
+                : selected?.pendingInstall ? "Installation vorbereitet"
+                    : selected?.detected ? "Discord ohne Modul" : "Discord nicht installiert";
             status.style.color = selected?.actuallyPatched ? "#23a55a" : "#f0b232";
             refreshButtons(systemState.operationInProgress);
 
@@ -401,13 +417,14 @@
                 row.querySelector(".branch-path").textContent = t.packageName + (t.detected ? ` • ${t.apkCount} APK(s)` : "");
                 const badge = row.querySelector(".badge-status");
                 badge.classList.toggle("patched", Boolean(t.actuallyPatched));
-                badge.textContent = t.actuallyPatched ? patchedLabel(t) : t.versionName;
+                badge.textContent = t.actuallyPatched ? patchedLabel(t)
+                    : t.pendingInstall ? "Installation vorbereitet" : t.versionName;
                 list.appendChild(row);
             }
         }
 
         function patchedLabel(target) {
-            return target.patchedVersion ? `Gepatcht (v${target.patchedVersion})` : "Gepatcht";
+            return target.patchedVersion ? `Modul v${target.patchedVersion} in APK` : "Modul in APK";
         }
 
         function grantInstallPermission() {
@@ -417,6 +434,12 @@
         function performInstall() {
             if (window.AndroidInstaller) {
                 refreshButtons(true);
+                const target = systemState?.targets?.find((entry) => entry.packageName === selectedPackage);
+                if (target?.pendingInstall) {
+                    appendPatchLog(`Setze die Installation für ${selectedPackage} fort …`, "info");
+                    window.AndroidInstaller.retryPendingInstall(selectedPackage);
+                    return;
+                }
                 appendPatchLog(`Bereite die Installation für ${selectedPackage} vor …`, "info");
                 window.AndroidInstaller.installVencord(selectedPackage);
             }

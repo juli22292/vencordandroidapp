@@ -1,19 +1,20 @@
 package com.juli22292.vencordforandroid.xposed;
 
-import android.app.Activity;
 import android.content.res.AssetManager;
 import android.content.res.XModuleResources;
-import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
+import android.os.Build;
+import android.os.Process;
 import android.util.AtomicFile;
-import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
@@ -23,24 +24,15 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
-/**
- * VencordForAndroid Xposed / LSPatch Module
- *
- * Hooks the native JNI bundle loader methods in the supported React Native variants:
- * 1. com.facebook.react.runtime.ReactInstance.loadJSBundleFromAssets(AssetManager, String)
- * 2. com.facebook.react.runtime.ReactInstance.loadJSBundleFromFile(String, String)
- * 3. com.facebook.react.bridge.CatalystInstanceImpl.jniLoadScriptFromAssets(AssetManager, String, boolean)
- * 4. com.facebook.react.bridge.CatalystInstanceImpl.jniLoadScriptFromFile(String, String, boolean)
- *
- */
+/** Queues the bundled bootstrap ahead of Discord's primary React Native bundle. */
 public class VencordXposedHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
+    private static final String BOOTSTRAP_ASSET = "vencordforandroid.js";
+    private static final String HOST_BUNDLE = "index.android.bundle";
+    private static volatile String modulePath;
 
-    private static volatile String modulePath = null;
-
-    private final AtomicBoolean hookedPackage = new AtomicBoolean(false);
-    private final AtomicBoolean bundleInjected = new AtomicBoolean(false);
-    private final AtomicBoolean toastShown = new AtomicBoolean(false);
-    private volatile String activeEngineName = "init";
+    private final AtomicBoolean hookedPackage = new AtomicBoolean();
+    private final Set<Object> scheduledRuntimes = Collections.synchronizedSet(
+            Collections.newSetFromMap(new WeakHashMap<>()));
 
     @Override
     public void initZygote(StartupParam startupParam) {
@@ -48,206 +40,131 @@ public class VencordXposedHook implements IXposedHookZygoteInit, IXposedHookLoad
     }
 
     @Override
-    public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lpparam) {
-        if (lpparam == null || lpparam.packageName == null) return;
-        String pkg = lpparam.packageName;
-        if (!pkg.equals("com.discord") && !pkg.equals("com.discord.ptb") && !pkg.equals("com.discord.canary")) {
-            return;
-        }
-        // Only hook Discord's main process (skip :phoenix or service processes)
-        if (lpparam.processName != null && !lpparam.processName.equals(pkg)) {
-            return;
-        }
+    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam params) {
+        if (params == null || params.appInfo == null || params.packageName == null) return;
+        String pkg = params.packageName;
+        if (!"com.discord".equals(pkg) && !"com.discord.ptb".equals(pkg) && !"com.discord.canary".equals(pkg)) return;
+        if (params.processName != null && !pkg.equals(params.processName)) return;
         if (!hookedPackage.compareAndSet(false, true)) return;
 
-        XposedBridge.log("[VencordForAndroid v" + BuildConfig.VERSION_NAME + "] Active inside main process: " + pkg);
-
-        final File cacheDir = new File(lpparam.appInfo.dataDir, "cache/vencordforandroid");
-        if (!cacheDir.exists()) {
-            cacheDir.mkdirs();
-        }
-        final File bundleFile = new File(cacheDir, "vencordforandroid-" + BuildConfig.VERSION_NAME + ".js");
+        log("module v" + BuildConfig.VERSION_NAME + " preparing on " + pkg
+                + " (Android API " + Build.VERSION.SDK_INT + ", " + (Process.is64Bit() ? "64-bit" : "32-bit") + ")");
+        File bundleFile = new File(params.appInfo.dataDir,
+                "cache/vencordforandroid/vencordforandroid-" + BuildConfig.VERSION_NAME + ".js");
         if (!extractBundledAsset(bundleFile)) {
-            XposedBridge.log("[VencordForAndroid] Bundled core asset could not be loaded.");
+            log("bundled core extraction failed; Discord will load normally");
             return;
         }
 
-        hookReactInstanceNative(lpparam.classLoader, bundleFile);
-
-        hookCatalystInstanceNative(lpparam.classLoader, bundleFile);
-
-        // Show subtle confirmation toast once when Discord Activity opens
-        try {
-            XposedHelpers.findAndHookMethod(Activity.class, "onCreate", Bundle.class, new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    if (toastShown.compareAndSet(false, true)) {
-                        final Activity act = (Activity) param.thisObject;
-                        new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                            try {
-                                String status = bundleInjected.get()
-                                        ? "VencordForAndroid v" + BuildConfig.VERSION_NAME + " geladen (" + activeEngineName + ")"
-                                        : "VencordForAndroid v" + BuildConfig.VERSION_NAME + " noch nicht geladen";
-                                Toast.makeText(act.getApplicationContext(), status, Toast.LENGTH_SHORT).show();
-                            } catch (Throwable ignored) {
-                            }
-                        }, 1800);
-                    }
-                }
-            });
-        } catch (Throwable ignored) {
-        }
+        boolean modern = hookLoader(params.classLoader, bundleFile, "ReactInstance",
+                "com.facebook.react.runtime.ReactInstance", "loadJSBundleFromFile", "loadJSBundleFromAssets", false);
+        boolean legacy = hookLoader(params.classLoader, bundleFile, "CatalystInstance",
+                "com.facebook.react.bridge.CatalystInstanceImpl", "jniLoadScriptFromFile", "jniLoadScriptFromAssets", true);
+        if (!modern && !legacy) log("no supported React Native bundle loader; Discord will load normally");
     }
 
-    private void hookReactInstanceNative(ClassLoader classLoader, final File bundleFile) {
+    private boolean hookLoader(ClassLoader classLoader, File bootstrap, String runtimeName,
+                               String className, String fileMethod, String assetMethod, boolean hasSyncFlag) {
         try {
-            Class<?> reactInstanceClass = XposedHelpers.findClassIfExists("com.facebook.react.runtime.ReactInstance", classLoader);
-            if (reactInstanceClass == null) {
-                XposedBridge.log("[VencordForAndroid] ReactInstance class not present in this Discord build");
-                return;
+            Class<?> type = XposedHelpers.findClassIfExists(className, classLoader);
+            if (type == null) return false;
+            Method loadFile = hasSyncFlag
+                    ? findMethod(type, fileMethod, String.class, String.class, boolean.class)
+                    : findMethod(type, fileMethod, String.class, String.class);
+            Method loadAssets = hasSyncFlag
+                    ? findMethod(type, assetMethod, AssetManager.class, String.class, boolean.class)
+                    : findMethod(type, assetMethod, AssetManager.class, String.class);
+            if (loadFile == null) {
+                log(runtimeName + " found without its supported file loader");
+                return false;
             }
 
-            final Method nativeLoadFromFile = findMethodSafe(reactInstanceClass, "loadJSBundleFromFile", String.class, String.class);
-            final Method nativeLoadFromAssets = findMethodSafe(reactInstanceClass, "loadJSBundleFromAssets", AssetManager.class, String.class);
-
-            if (nativeLoadFromFile == null) {
-                XposedBridge.log("[VencordForAndroid] ReactInstance.loadJSBundleFromFile not found");
-                return;
-            }
-
-            XC_MethodHook hook = new XC_MethodHook() {
+            XC_MethodHook bootstrapHook = new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    if (!bundleInjected.compareAndSet(false, true)) return;
+                    if (!isPrimaryBundle(param.args) || param.thisObject == null
+                            || !scheduledRuntimes.add(param.thisObject)) return;
                     try {
-                        if (bundleFile.isFile() && bundleFile.length() > 0) {
-                            String absPath = bundleFile.getAbsolutePath();
-                            activeEngineName = "ReactInstance";
-                            XposedBridge.log("[VencordForAndroid] Injecting bundle via ReactInstance.loadJSBundleFromFile: " + absPath);
-                            XposedBridge.invokeOriginalMethod(
-                                    nativeLoadFromFile,
-                                    param.thisObject,
-                                    new Object[]{absPath, absPath}
-                            );
-                        } else {
-                            bundleInjected.set(false);
-                        }
-                    } catch (Throwable t) {
-                        bundleInjected.set(false);
-                        XposedBridge.log("[VencordForAndroid] ReactInstance native injection error: " + t.getMessage());
+                        String path = bootstrap.getAbsolutePath();
+                        Object[] args = hasSyncFlag
+                                ? new Object[]{path, path, Boolean.TRUE.equals(param.args[2])}
+                                : new Object[]{path, path};
+                        XposedBridge.invokeOriginalMethod(loadFile, param.thisObject, args);
+                        log("bootstrap queued via " + runtimeName + "; waiting for JavaScript startup");
+                    } catch (Throwable failure) {
+                        scheduledRuntimes.remove(param.thisObject);
+                        log(runtimeName + " rejected the bootstrap (" + failure.getClass().getSimpleName() + ")");
                     }
                 }
             };
-
-            XposedBridge.hookMethod(nativeLoadFromFile, hook);
-            XposedBridge.log("[VencordForAndroid] Hooked native ReactInstance.loadJSBundleFromFile");
-
-            if (nativeLoadFromAssets != null) {
-                XposedBridge.hookMethod(nativeLoadFromAssets, hook);
-                XposedBridge.log("[VencordForAndroid] Hooked native ReactInstance.loadJSBundleFromAssets");
-            }
-        } catch (Throwable t) {
-            XposedBridge.log("[VencordForAndroid] ReactInstance hook error: " + t.getMessage());
-        }
-    }
-
-    private void hookCatalystInstanceNative(ClassLoader classLoader, final File bundleFile) {
-        try {
-            Class<?> catalystClass = XposedHelpers.findClassIfExists("com.facebook.react.bridge.CatalystInstanceImpl", classLoader);
-            if (catalystClass == null) return;
-
-            final Method jniLoadFromFile = findMethodSafe(catalystClass, "jniLoadScriptFromFile", String.class, String.class, boolean.class);
-            final Method jniLoadFromAssets = findMethodSafe(catalystClass, "jniLoadScriptFromAssets", AssetManager.class, String.class, boolean.class);
-
-            if (jniLoadFromFile == null) return;
-
-            XC_MethodHook hook = new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    if (!bundleInjected.compareAndSet(false, true)) return;
-                    try {
-                        if (bundleFile.isFile() && bundleFile.length() > 0) {
-                            String absPath = bundleFile.getAbsolutePath();
-                            boolean loadSync = param.args.length >= 3 && param.args[2] instanceof Boolean
-                                    ? (Boolean) param.args[2]
-                                    : false;
-                            activeEngineName = "Catalyst";
-                            XposedBridge.log("[VencordForAndroid] Injecting bundle via CatalystInstanceImpl.jniLoadScriptFromFile: " + absPath);
-                            XposedBridge.invokeOriginalMethod(
-                                    jniLoadFromFile,
-                                    param.thisObject,
-                                    new Object[]{absPath, absPath, loadSync}
-                            );
-                        } else {
-                            bundleInjected.set(false);
-                        }
-                    } catch (Throwable t) {
-                        bundleInjected.set(false);
-                        XposedBridge.log("[VencordForAndroid] Catalyst native injection error: " + t.getMessage());
-                    }
-                }
-            };
-
-            XposedBridge.hookMethod(jniLoadFromFile, hook);
-            if (jniLoadFromAssets != null) {
-                XposedBridge.hookMethod(jniLoadFromAssets, hook);
-            }
-            XposedBridge.log("[VencordForAndroid] Hooked native CatalystInstanceImpl JNI loaders");
-        } catch (Throwable t) {
-            XposedBridge.log("[VencordForAndroid] Catalyst hook error: " + t.getMessage());
-        }
-    }
-
-    private Method findMethodSafe(Class<?> cls, String name, Class<?>... params) {
-        try {
-            Method m = cls.getDeclaredMethod(name, params);
-            m.setAccessible(true);
-            return m;
-        } catch (Throwable ignored) {
-            return null;
-        }
-    }
-
-    private boolean extractBundledAsset(File dest) {
-        try (InputStream is = VencordXposedHook.class.getClassLoader().getResourceAsStream("assets/vencordforandroid.js")) {
-            if (is != null && writeAsset(is, dest)) return true;
-        } catch (Throwable ignored) {
-        }
-
-        if (modulePath == null) return false;
-        try {
-            XModuleResources modRes = XModuleResources.createInstance(modulePath, null);
-            try (InputStream is = modRes.getAssets().open("vencordforandroid.js")) {
-                return writeAsset(is, dest);
-            }
-        } catch (Throwable t) {
-            XposedBridge.log("[VencordForAndroid] Asset extraction error: " + t.getMessage());
+            XposedBridge.hookMethod(loadFile, bootstrapHook);
+            if (loadAssets != null) XposedBridge.hookMethod(loadAssets, bootstrapHook);
+            log(runtimeName + " loaders registered (file" + (loadAssets != null ? ", assets" : "") + ")");
+            return true;
+        } catch (Throwable failure) {
+            log(runtimeName + " loader registration failed (" + failure.getClass().getSimpleName() + ")");
             return false;
         }
     }
 
-    private boolean writeAsset(InputStream in, File dest) throws Exception {
-        byte[] data = readAll(in);
-        if (data.length == 0) return false;
-        AtomicFile file = new AtomicFile(dest);
+    private boolean isPrimaryBundle(Object[] args) {
+        for (int i = 0; i < Math.min(args.length, 2); i++) {
+            if (!(args[i] instanceof String source)) continue;
+            if (HOST_BUNDLE.equals(source) || source.endsWith("/" + HOST_BUNDLE)) return true;
+        }
+        return false;
+    }
+
+    private Method findMethod(Class<?> type, String name, Class<?>... params) {
+        try {
+            Method method = type.getDeclaredMethod(name, params);
+            method.setAccessible(true);
+            return method;
+        } catch (NoSuchMethodException ignored) {
+            return null;
+        }
+    }
+
+    private boolean extractBundledAsset(File destination) {
+        try (InputStream asset = VencordXposedHook.class.getClassLoader().getResourceAsStream("assets/" + BOOTSTRAP_ASSET)) {
+            if (asset != null && writeAsset(asset, destination)) return true;
+        } catch (Exception ignored) {
+            // Some Xposed loaders expose packaged assets only through XModuleResources.
+        }
+
+        if (modulePath == null) return false;
+        try (InputStream asset = XModuleResources.createInstance(modulePath, null).getAssets().open(BOOTSTRAP_ASSET)) {
+            return writeAsset(asset, destination);
+        } catch (Throwable failure) {
+            log("asset read failed (" + failure.getClass().getSimpleName() + ")");
+            return false;
+        }
+    }
+
+    private boolean writeAsset(InputStream input, File destination) throws Exception {
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        byte[] chunk = new byte[16384];
+        for (int read; (read = input.read(chunk)) != -1; ) buffer.write(chunk, 0, read);
+        byte[] data = buffer.toByteArray();
+        String header = new String(data, 0, Math.min(data.length, 8192), StandardCharsets.UTF_8);
+        if (!header.contains("VencordForAndroid v" + BuildConfig.VERSION_NAME + " (React Native")) {
+            log("unexpected version in the bundled bootstrap");
+            return false;
+        }
+
+        AtomicFile file = new AtomicFile(destination);
         FileOutputStream out = file.startWrite();
         try {
             out.write(data);
             file.finishWrite(out);
             return true;
-        } catch (Exception e) {
+        } catch (Exception failure) {
             file.failWrite(out);
-            throw e;
+            throw failure;
         }
     }
 
-    private byte[] readAll(InputStream is) throws Exception {
-        ByteArrayOutputStream bos = new ByteArrayOutputStream();
-        byte[] buf = new byte[16384];
-        int n;
-        while ((n = is.read(buf)) != -1) {
-            bos.write(buf, 0, n);
-        }
-        return bos.toByteArray();
+    private void log(String message) {
+        XposedBridge.log("[VencordForAndroid] " + message);
     }
 }
