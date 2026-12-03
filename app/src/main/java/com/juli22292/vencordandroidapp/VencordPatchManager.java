@@ -158,6 +158,31 @@ public class VencordPatchManager {
         SessionInstaller.installApks(context, targetPackage, Arrays.asList(apks), false);
     }
 
+    public String verifyInstalledPatch(String targetPackage) throws Exception {
+        String expectedCore = prefs.getString(STAGED_CORE_VERSION + targetPackage, null);
+        long expectedDiscordVersion = prefs.getLong(STAGED_DISCORD_VERSION + targetPackage, -1);
+        int expectedApkCount = prefs.getInt(STAGED_COUNT + targetPackage, 0);
+        PackageInfo installed = context.getPackageManager().getPackageInfo(targetPackage, 0);
+        ApplicationInfo appInfo = installed.applicationInfo;
+        if (appInfo == null || appInfo.publicSourceDir == null
+                || installed.getLongVersionCode() != expectedDiscordVersion) {
+            throw new IOException("Die vorbereitete Discord-Version wurde nicht gefunden.");
+        }
+        int splitCount = appInfo.splitPublicSourceDirs == null ? 0 : appInfo.splitPublicSourceDirs.length;
+        if (1 + splitCount != expectedApkCount) throw new IOException("Die installierten Discord-Splits sind unvollständig.");
+
+        File installedBase = new File(appInfo.publicSourceDir);
+        if (expectedCore == null || !expectedCore.equals(readPackagedCoreVersion(installedBase))) {
+            throw new IOException("Im installierten Discord-Paket wurde die erwartete Core-Version nicht gefunden.");
+        }
+        for (File staged : listPatchedApks(targetPackage)) {
+            if (!containsModule(staged)) continue;
+            if (MessageDigest.isEqual(hashPackagedModule(staged), hashPackagedModule(installedBase))) return expectedCore;
+            break;
+        }
+        throw new IOException("Das installierte Vencord-Modul unterscheidet sich vom vorbereiteten Modul.");
+    }
+
     public void retryPendingPatchedInstall(String targetPackage, PatchLogCallback callback) {
         if (!beginOperation(targetPackage, callback)) return;
         new Thread(() -> {
@@ -452,18 +477,25 @@ public class VencordPatchManager {
     }
 
     private void verifyEmbeddedModule(File patchedBase, File embeddedModule) throws Exception {
-        MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        try (ZipFile archive = new ZipFile(patchedBase);
-             InputStream bundled = new FileInputStream(embeddedModule);
-             InputStream staged = archive.getInputStream(archive.getEntry(MODULE_ENTRY))) {
-            byte[] expected = hashStream(digest, bundled);
-            if (!MessageDigest.isEqual(expected, hashStream(digest, staged))) {
+        try (InputStream bundled = new FileInputStream(embeddedModule)) {
+            if (!MessageDigest.isEqual(hashStream(bundled), hashPackagedModule(patchedBase))) {
                 throw new IOException("Das gepatchte Modul unterscheidet sich vom Modul im Installer.");
             }
         }
     }
 
-    private byte[] hashStream(MessageDigest digest, InputStream stream) throws IOException {
+    private byte[] hashPackagedModule(File base) throws Exception {
+        try (ZipFile archive = new ZipFile(base)) {
+            ZipEntry entry = archive.getEntry(MODULE_ENTRY);
+            if (entry == null) throw new IOException("Das Vencord-Modul fehlt in der Discord-Basis-APK.");
+            try (InputStream module = archive.getInputStream(entry)) {
+                return hashStream(module);
+            }
+        }
+    }
+
+    private byte[] hashStream(InputStream stream) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
         try (DigestInputStream hashing = new DigestInputStream(stream, digest)) {
             byte[] buffer = new byte[16384];
             while (hashing.read(buffer) != -1) {

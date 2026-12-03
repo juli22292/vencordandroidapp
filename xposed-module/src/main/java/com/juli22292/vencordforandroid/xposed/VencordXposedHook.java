@@ -24,10 +24,9 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
-/** Queues the bundled bootstrap ahead of Discord's primary React Native bundle. */
+/** Queues the bundled bootstrap before each Discord React Native runtime loads its first script. */
 public class VencordXposedHook implements IXposedHookZygoteInit, IXposedHookLoadPackage {
     private static final String BOOTSTRAP_ASSET = "vencordforandroid.js";
-    private static final String HOST_BUNDLE = "index.android.bundle";
     private static volatile String modulePath;
 
     private final AtomicBoolean hookedPackage = new AtomicBoolean();
@@ -82,15 +81,16 @@ public class VencordXposedHook implements IXposedHookZygoteInit, IXposedHookLoad
             XC_MethodHook bootstrapHook = new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
-                    if (!isPrimaryBundle(param.args) || param.thisObject == null
-                            || !scheduledRuntimes.add(param.thisObject)) return;
+                    // This runs only on Discord's runtime loaders. Its choice of bundle path
+                    // belongs to the host and may differ between APK and downloaded bundles.
+                    if (param.thisObject == null || !scheduledRuntimes.add(param.thisObject)) return;
                     try {
                         String path = bootstrap.getAbsolutePath();
                         Object[] args = hasSyncFlag
                                 ? new Object[]{path, path, Boolean.TRUE.equals(param.args[2])}
                                 : new Object[]{path, path};
                         XposedBridge.invokeOriginalMethod(loadFile, param.thisObject, args);
-                        log("bootstrap queued via " + runtimeName + "; waiting for JavaScript startup");
+                        log("bootstrap queued before Discord's " + runtimeName + " bundle");
                     } catch (Throwable failure) {
                         scheduledRuntimes.remove(param.thisObject);
                         log(runtimeName + " rejected the bootstrap (" + failure.getClass().getSimpleName() + ")");
@@ -105,14 +105,6 @@ public class VencordXposedHook implements IXposedHookZygoteInit, IXposedHookLoad
             log(runtimeName + " loader registration failed (" + failure.getClass().getSimpleName() + ")");
             return false;
         }
-    }
-
-    private boolean isPrimaryBundle(Object[] args) {
-        for (int i = 0; i < Math.min(args.length, 2); i++) {
-            if (!(args[i] instanceof String source)) continue;
-            if (HOST_BUNDLE.equals(source) || source.endsWith("/" + HOST_BUNDLE)) return true;
-        }
-        return false;
     }
 
     private Method findMethod(Class<?> type, String name, Class<?>... params) {

@@ -10,7 +10,7 @@
 
 ## Download
 
-Version `0.1.3` von **`vencordandroidapp.apk`** enthält VencordForAndroid `0.1.4`. Der Installer prüft die vorbereitete Discord-Installation einschließlich APK-Splits und Core-Bundle und zeigt an, welche Core-Version in der Discord-APK steckt. Den Laufzeitstatus siehst du nach dem Start in Discord unter **Vencord**. [APK herunterladen](https://github.com/juli22292/vencordandroidapp/releases/download/0.1.3/vencordandroidapp.apk)
+Version `0.1.4` von **`vencordandroidapp.apk`** enthält VencordForAndroid `0.1.5`. Der Installer vergleicht nach der Android-Bestätigung das installierte Core-Modul mit dem vorbereiteten Modul. Der Loader startet Vencord vor Discords erstem React-Native-Skript. Den Laufzeitstatus siehst du in Discord unter **Vencord**. [APK herunterladen](https://github.com/juli22292/vencordandroidapp/releases/download/0.1.4/vencordandroidapp.apk)
 
 Aktualisiere den vorhandenen Installer und wähle **Reinstall / Repair**, um das neue Bundle in Discord zu installieren. Der Installer verwendet LSPatch 1.2 zum Verpacken der APKs. [LSPatch 1.2 und Quellcode](https://github.com/JingMatrix/LSPatch/releases/tag/v1.2)
 

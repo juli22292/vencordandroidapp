@@ -5,17 +5,17 @@ function _createClass(e, r, t) { return r && _defineProperties(e.prototype, r), 
 function _toPropertyKey(t) { var i = _toPrimitive(t, "string"); return "symbol" == typeof i ? i : i + ""; }
 function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; if ("undefined" != typeof Symbol && void 0 !== (r = t[Symbol.toPrimitive])) { var i = r.call(t, e || "default"); if ("object" != typeof i) return i; throw new TypeError("@@toPrimitive must return a primitive value."); } return ("string" === e ? String : Number)(t); }
 /**
- * VencordForAndroid v0.1.4 (React Native / Hermes Bundle for com.discord)
+ * VencordForAndroid v0.1.5 (React Native / Hermes Bundle for com.discord)
  * Repository: https://github.com/juli22292/vencordforandroid
  * Includes 5 Android plugins
- * Built: 2026-12-03T16:11:25.879Z
+ * Built: 2026-12-03T16:41:11.475Z
  */
 (function (global) {
   "use strict";
 
   try {
     // --- Module: src/core/Version.js ---
-    const CORE_VERSION = "0.1.4";
+    const CORE_VERSION = "0.1.5";
 
     // --- Module: src/core/Settings.js ---
     /**
@@ -517,39 +517,48 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
         // --- 3. Discord Metro (React Native Android) & Webpack Module Discovery ---
       }, {
         key: "observeMetroDefinitions",
-        value: function observeMetroDefinitions(onEntryLoaded) {
+        value: function observeMetroDefinitions(onFirstFactoryLoaded) {
           const engine = this;
           const original = Object.getOwnPropertyDescriptor(globalThis, "__d");
-          let wrapped;
-          const assign = next => {
-            wrapped = typeof next !== "function" ? next : function (factory, id, ...args) {
-              if (typeof factory !== "function") return next.call(this, factory, id, ...args);
-              const observeFactory = function (...factoryArgs) {
-                const result = factory.apply(this, factoryArgs);
-                try {
-                  const record = factoryArgs[4];
-                  const exports = record?.exports;
-                  if (exports && (typeof exports === "object" || typeof exports === "function")) {
-                    engine.metroModules.set(id, record);
-                    engine.metroExportOwners.set(exports, record);
-                    engine._notifyWaiters(record);
-                  }
-                  if (id === 0) onEntryLoaded();
-                } catch (error) {
-                  globalThis.console?.error?.("[VencordForAndroid] Metro observer:", error);
+          let reportedFactory = false;
+          const wrap = next => typeof next !== "function" ? next : function (factory, id, ...args) {
+            if (typeof factory !== "function") return next.call(this, factory, id, ...args);
+            const observeFactory = function (...factoryArgs) {
+              const result = factory.apply(this, factoryArgs);
+              try {
+                if (!reportedFactory) {
+                  reportedFactory = true;
+                  onFirstFactoryLoaded();
                 }
-                return result;
-              };
-              return next.call(this, observeFactory, id, ...args);
+                const record = factoryArgs[4];
+                const exports = record?.exports;
+                if (exports && (typeof exports === "object" || typeof exports === "function")) {
+                  engine.metroModules.set(id, record);
+                  engine.metroExportOwners.set(exports, record);
+                  engine._notifyWaiters(record);
+                }
+              } catch (error) {
+                globalThis.console?.error?.("[VencordForAndroid] Metro observer:", error);
+              }
+              return result;
             };
+            return next.call(this, observeFactory, id, ...args);
           };
-          assign(globalThis.__d);
+          if (original && !original.configurable) {
+            if (!original.writable || typeof original.value !== "function") return false;
+            globalThis.__d = wrap(original.value);
+            return true;
+          }
+          let wrapped = wrap(globalThis.__d);
           Object.defineProperty(globalThis, "__d", {
             configurable: true,
             enumerable: original?.enumerable ?? true,
             get: () => wrapped,
-            set: assign
+            set: define => {
+              wrapped = wrap(define);
+            }
           });
+          return true;
         }
       }, {
         key: "patchableMetroExport",
@@ -570,16 +579,25 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
         value: function _notifyWaiters(record) {
           if (this.waitSubscriptions.size === 0) return;
           for (const sub of Array.from(this.waitSubscriptions)) {
-            if (sub.matching || !this.waitSubscriptions.has(sub)) continue;
+            if (!this.waitSubscriptions.has(sub)) continue;
+            sub.pending.add(record);
+            if (sub.matching) continue;
             sub.matching = true;
             try {
-              const exports = record.exports;
-              if (sub.tryMatch(exports) || sub.tryMatch(exports?.default)) {
-                this.waitSubscriptions.delete(sub);
+              for (const candidate of sub.pending) {
+                if (!this.waitSubscriptions.has(sub)) break;
+                const exports = candidate.exports;
+                try {
+                  if (sub.tryMatch(exports) || sub.tryMatch(exports?.default)) {
+                    this.waitSubscriptions.delete(sub);
+                    break;
+                  }
+                } catch (error) {
+                  globalThis.console?.error?.("[VencordForAndroid] Module exports:", error);
+                }
               }
-            } catch (error) {
-              globalThis.console?.error?.("[VencordForAndroid] Module exports:", error);
             } finally {
+              sub.pending.clear();
               sub.matching = false;
             }
           }
@@ -747,7 +765,8 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
           if (this.find(tryMatch)) return () => {};
           const sub = {
             tryMatch,
-            matching: false
+            matching: false,
+            pending: new Set()
           };
           this.waitSubscriptions.add(sub);
           return () => this.waitSubscriptions.delete(sub);
@@ -5265,6 +5284,7 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
     }();
     const VencordForAndroid = new VencordForAndroidRuntime();
     const startVencordPlugins = () => {
+      // Let synchronous Metro startup finish before looking up native modules.
       Promise.resolve().then(() => VencordForAndroid.startPlugins()).catch(err => {
         globalThis.console?.error?.("[VencordForAndroid] Startup failed:", err);
       });
@@ -5275,10 +5295,16 @@ function _toPrimitive(t, e) { if ("object" != typeof t || !t) return t; var r; i
       if (!globalThis.Vencord || globalThis.Vencord === previous) globalThis.Vencord = VencordForAndroid;
       logRuntime(`bootstrap evaluated v${CORE_VERSION}`);
       try {
-        VencordForAndroid.init();
-        Patcher.observeMetroDefinitions(startVencordPlugins);
+        if (!Patcher.observeMetroDefinitions(startVencordPlugins)) {
+          logRuntime("Metro definition hook is unavailable", 3);
+        }
       } catch (error) {
         logRuntime(`Metro setup failed: ${error}`, 3);
+      }
+      try {
+        VencordForAndroid.init();
+      } catch (error) {
+        logRuntime(`runtime initialization failed: ${error}`, 3);
       }
       if (typeof globalThis.__r === "function") startVencordPlugins();
     }

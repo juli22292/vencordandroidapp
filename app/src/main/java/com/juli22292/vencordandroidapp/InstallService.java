@@ -64,8 +64,10 @@ public class InstallService extends Service {
                 if (SessionInstaller.ACTION_INSTALL.equals(action)) {
                     String conflictingPackage = intent.getStringExtra(PackageInstaller.EXTRA_OTHER_PACKAGE_NAME);
                     if (status == PackageInstaller.STATUS_SUCCESS) {
+                        String core = pm.verifyInstalledPatch(targetPackage);
                         pm.clearPreparedInstall(targetPackage);
-                        showResult(pm, targetPackage, "Android hat das Discord-Paket installiert. Öffne Discord und prüfe den Vencord-Abschnitt.");
+                        showResult(pm, targetPackage, "Discord enthält das geprüfte Vencord-Modul v" + core
+                                + ". Öffne Discord und prüfe den Vencord-Abschnitt.");
                     } else if (status == PackageInstaller.STATUS_FAILURE_CONFLICT
                             && intent.getBooleanExtra("allow_replace", false)
                             && (conflictingPackage == null || targetPackage.equals(conflictingPackage))
